@@ -3806,7 +3806,12 @@ impl LocalLspStore {
             registrations.did_change_watched_files.values().flatten(),
             cx,
         );
-        let watcher = watch_builder.build(self.fs.clone(), language_server_id, cx);
+        let previous_watcher = self
+            .language_server_watched_paths
+            .remove(&language_server_id)
+            .unwrap_or_default();
+        let watcher =
+            watch_builder.build(self.fs.clone(), language_server_id, previous_watcher, cx);
         self.language_server_watched_paths
             .insert(language_server_id, watcher);
 
@@ -14056,6 +14061,7 @@ impl LanguageServerWatchedPathsBuilder {
         self,
         fs: Arc<dyn Fs>,
         language_server_id: LanguageServerId,
+        mut previous_watcher: LanguageServerWatchedPaths,
         cx: &mut Context<LspStore>,
     ) -> LanguageServerWatchedPaths {
         let lsp_store = cx.weak_entity();
@@ -14065,6 +14071,10 @@ impl LanguageServerWatchedPathsBuilder {
             .abs_paths
             .into_iter()
             .map(|(abs_path, globset)| {
+                if let Some((_, task)) = previous_watcher.abs_paths.remove(&abs_path) {
+                    return (abs_path, (globset, task));
+                }
+
                 let task = cx.spawn({
                     let abs_path = abs_path.clone();
                     let fs = fs.clone();
