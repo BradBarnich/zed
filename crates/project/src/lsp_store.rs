@@ -32,6 +32,7 @@ use crate::{
     ManifestProvidersStore, Project, ProjectItem, ProjectPath, ProjectTransaction,
     PulledDiagnostics, ResolveState, Symbol,
     buffer_store::{BufferStore, BufferStoreEvent},
+    debounced_delay::DebouncedDelay,
     environment::ProjectEnvironment,
     lsp_command::{self, *},
     lsp_store::{
@@ -165,6 +166,7 @@ pub use worktree::{
 
 const SERVER_LAUNCHING_BEFORE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SERVER_PROGRESS_THROTTLE_TIMEOUT: Duration = Duration::from_millis(100);
+const LANGUAGE_SERVER_WATCHED_PATHS_REBUILD_DELAY: Duration = Duration::from_millis(50);
 const WORKSPACE_DIAGNOSTICS_TOKEN_START: &str = "id:";
 const SERVER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 static NEXT_PROMPT_REQUEST_ID: AtomicUsize = AtomicUsize::new(0);
@@ -301,6 +303,7 @@ pub struct LocalLspStore {
     buffers_being_formatted: HashSet<BufferId>,
     last_workspace_edits_by_language_server: HashMap<LanguageServerId, ProjectTransaction>,
     language_server_watched_paths: HashMap<LanguageServerId, LanguageServerWatchedPaths>,
+    language_server_watched_paths_rebuilds: HashMap<LanguageServerId, DebouncedDelay<LspStore>>,
     watched_manifest_filenames: HashSet<ManifestName>,
     language_server_paths_watched_for_rename:
         HashMap<LanguageServerId, RenamePathsWatchedForServer>,
@@ -3601,6 +3604,8 @@ impl LocalLspStore {
         for server_id_to_remove in &servers_to_remove {
             self.language_server_watched_paths
                 .remove(server_id_to_remove);
+            self.language_server_watched_paths_rebuilds
+                .remove(server_id_to_remove);
             self.language_server_paths_watched_for_rename
                 .remove(server_id_to_remove);
             self.last_workspace_edits_by_language_server
@@ -3808,6 +3813,26 @@ impl LocalLspStore {
         cx.notify();
     }
 
+    fn schedule_rebuild_watched_paths(
+        &mut self,
+        language_server_id: LanguageServerId,
+        cx: &mut Context<LspStore>,
+    ) {
+        self.language_server_watched_paths_rebuilds
+            .entry(language_server_id)
+            .or_default()
+            .fire_new(
+                LANGUAGE_SERVER_WATCHED_PATHS_REBUILD_DELAY,
+                cx,
+                move |this, cx| {
+                    if let Some(local) = this.as_local_mut() {
+                        local.rebuild_watched_paths(language_server_id, cx);
+                    }
+                    Task::ready(())
+                },
+            );
+    }
+
     fn on_lsp_did_change_watched_files(
         &mut self,
         language_server_id: LanguageServerId,
@@ -3824,7 +3849,7 @@ impl LocalLspStore {
             .did_change_watched_files
             .insert(registration_id.to_string(), params.watchers);
 
-        self.rebuild_watched_paths(language_server_id, cx);
+        self.schedule_rebuild_watched_paths(language_server_id, cx);
     }
 
     fn on_lsp_unregister_did_change_watched_files(
@@ -3856,7 +3881,7 @@ impl LocalLspStore {
             );
         }
 
-        self.rebuild_watched_paths(language_server_id, cx);
+        self.schedule_rebuild_watched_paths(language_server_id, cx);
     }
 
     async fn initialization_options_for_adapter(
@@ -4285,6 +4310,7 @@ impl LspStore {
                 language_servers: Default::default(),
                 last_workspace_edits_by_language_server: Default::default(),
                 language_server_watched_paths: Default::default(),
+                language_server_watched_paths_rebuilds: Default::default(),
                 language_server_paths_watched_for_rename: Default::default(),
                 language_server_dynamic_registrations: Default::default(),
                 buffers_being_formatted: Default::default(),
@@ -11242,6 +11268,9 @@ impl LspStore {
             });
         }
         local.language_server_watched_paths.remove(&server_id);
+        local
+            .language_server_watched_paths_rebuilds
+            .remove(&server_id);
 
         let server_state = local.language_servers.remove(&server_id);
         self.cleanup_lsp_data(server_id);
