@@ -3641,6 +3641,10 @@ impl LocalLspStore {
             .collect::<Vec<_>>();
 
         let mut worktree_globs = HashMap::default();
+        let mut worktree_prefixes_to_scan: HashMap<
+            WorktreeId,
+            (Entity<Worktree>, BTreeSet<Arc<RelPath>>),
+        > = HashMap::default();
         let mut abs_globs = HashMap::default();
         log::trace!(
             "Processing new watcher paths for language server with id {}",
@@ -3651,11 +3655,16 @@ impl LocalLspStore {
             if let Some((worktree, literal_prefix, pattern)) =
                 Self::worktree_and_path_for_file_watcher(&worktrees, watcher, cx)
             {
+                let worktree_handle = worktree.clone();
                 worktree.update(cx, |worktree, _| {
                     if let Some((tree, glob)) =
                         worktree.as_local_mut().zip(Glob::new(&pattern).log_err())
                     {
-                        tree.add_path_prefix_to_scan(literal_prefix);
+                        worktree_prefixes_to_scan
+                            .entry(tree.id())
+                            .or_insert_with(|| (worktree_handle.clone(), BTreeSet::default()))
+                            .1
+                            .insert(literal_prefix);
                         worktree_globs
                             .entry(tree.id())
                             .or_insert_with(GlobSetBuilder::new)
@@ -3730,6 +3739,27 @@ impl LocalLspStore {
                     }
                 }
             }
+        }
+
+        for (worktree, path_prefixes) in worktree_prefixes_to_scan.into_values() {
+            let mut minimal_path_prefixes: Vec<Arc<RelPath>> = Vec::new();
+            for path_prefix in path_prefixes {
+                if minimal_path_prefixes
+                    .iter()
+                    .any(|existing| path_prefix.starts_with(existing.as_ref()))
+                {
+                    continue;
+                }
+                minimal_path_prefixes.push(path_prefix);
+            }
+
+            worktree.update(cx, |worktree, _| {
+                if let Some(worktree) = worktree.as_local() {
+                    for path_prefix in minimal_path_prefixes {
+                        worktree.add_path_prefix_to_scan(path_prefix);
+                    }
+                }
+            });
         }
 
         let mut watch_builder = LanguageServerWatchedPathsBuilder::default();
