@@ -3672,7 +3672,7 @@ impl LocalLspStore {
                     }
                 });
             } else {
-                let (path, pattern) = match &watcher.glob_pattern {
+                let (mut path, mut pattern) = match &watcher.glob_pattern {
                     lsp::GlobPattern::String(s) => {
                         let watcher_path = SanitizedPath::new(s);
                         let path = glob_literal_prefix(watcher_path.as_path());
@@ -3717,6 +3717,12 @@ impl LocalLspStore {
                         (base_uri, pattern)
                     }
                 };
+                if pattern.is_empty()
+                    && let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+                {
+                    pattern = file_name.to_string_lossy().into_owned();
+                    path = parent.to_path_buf();
+                }
 
                 if let Some(glob) = Glob::new(&pattern).log_err() {
                     if !path
